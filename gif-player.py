@@ -2,11 +2,16 @@
 """
 gif-player: toca um GIF como ASCII colorido no terminal, com música e letra (.lrc).
 
-Uso:
-    python gif-player.py animacao.gif musica.mp3 letra.lrc
-    (ou arraste os arquivos para cima do .exe; a ordem não importa)
+Modo "leigo": basta dar duplo clique. O programa procura sozinho o .gif, o áudio e
+o .lrc, nesta ordem:
+    1) arquivos passados por argumento / arrastados para cima do .exe
+    2) arquivos embutidos no .exe (pasta "media" no momento do build)
+    3) arquivos na pasta "media" ou na mesma pasta do programa
+    4) se nada for achado, pergunta os caminhos
 
-Windows: o áudio usa o MCI do próprio sistema (MP3/WAV/WMA), sem instalar nada.
+Durante a reprodução: Esc ou Q para sair.
+
+Windows: áudio via MCI do próprio sistema (MP3/WAV/WMA), sem instalar nada.
 Linux/macOS: usa pygame-ce (pip install pygame-ce).
 """
 import sys, os, re, time, shutil, argparse, bisect, ctypes, random, traceback
@@ -45,6 +50,43 @@ try:
     LANCZOS = Image.Resampling.LANCZOS
 except AttributeError:  # Pillow antigo
     LANCZOS = Image.LANCZOS
+
+
+def go_big():
+    """Tenta deixar a janela grande (melhor esforço). Retorna função que desfaz."""
+    nothing = lambda: None
+    if os.name != "nt":
+        return nothing
+    try:
+        user32 = ctypes.windll.user32
+        if os.environ.get("WT_SESSION"):  # Windows Terminal: alterna tela cheia com F11
+            if shutil.get_terminal_size()[0] >= 140:
+                return nothing
+
+            def f11():
+                user32.keybd_event(0x7A, 0, 0, 0)
+                user32.keybd_event(0x7A, 0, 2, 0)
+
+            f11()
+            time.sleep(0.8)
+            return f11
+        hwnd = ctypes.windll.kernel32.GetConsoleWindow()  # console clássico: maximiza
+        if hwnd:
+            user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
+            time.sleep(0.4)
+            return lambda: user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    except Exception:
+        pass
+    return nothing
+
+
+def quit_key_pressed():
+    if os.name == "nt":
+        import msvcrt
+        while msvcrt.kbhit():
+            if msvcrt.getwch() in ("q", "Q", "\x1b"):
+                return True
+    return False
 
 
 # ---------------------------------------------------------------- áudio
@@ -132,8 +174,7 @@ def parse_lrc(path):
 
 
 def center(text, width):
-    text = text[:width]
-    return text.center(width)
+    return text[:width].center(width)
 
 
 # ---------------------------------------------------------------- animação
@@ -190,7 +231,7 @@ def load_frames(path, cols, rows, quant, jitter, contrast):
             img = ImageOps.autocontrast(img, cutoff=1)
 
         frames.append("\n".join(pad + l for l in render(img, quant, jitter)))
-        print("Renderizando frames... %d/%d" % (n, total_frames), end="\r", flush=True)
+        print("Preparando a animação... %d%%" % (n * 100 // total_frames), end="\r", flush=True)
 
     ends, total = [], 0.0
     for d in delays:
@@ -200,90 +241,144 @@ def load_frames(path, cols, rows, quant, jitter, contrast):
 
 
 # ---------------------------------------------------------------- arquivos
+AUDIO_EXT = (".mp3", ".wav", ".wma", ".ogg", ".flac", ".m4a")
+
+
+def kind_of(path):
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".gif":
+        return "gif"
+    if ext in AUDIO_EXT:
+        return "audio"
+    if ext == ".lrc":
+        return "lrc"
+    return None
+
+
+def search_dirs():
+    """Onde procurar arquivos automaticamente (embutidos primeiro)."""
+    dirs = []
+    mei = getattr(sys, "_MEIPASS", None)  # pasta temporária do .exe --onefile
+    if mei:
+        dirs += [os.path.join(mei, "media"), mei]
+    if getattr(sys, "frozen", False):
+        base = os.path.dirname(sys.executable)
+    else:
+        base = os.path.dirname(os.path.abspath(__file__))
+    dirs += [os.path.join(base, "media"), base]
+    seen, out = set(), []
+    for d in dirs:
+        if os.path.isdir(d) and d not in seen:
+            seen.add(d)
+            out.append(d)
+    return out
+
+
+def auto_find():
+    found = {}
+    for d in search_dirs():
+        for name in sorted(os.listdir(d)):
+            p = os.path.join(d, name)
+            k = kind_of(name)
+            if k and k not in found and os.path.isfile(p):
+                found[k] = p
+    return found
+
+
 def clean(p):
     return p.strip().strip('"').strip("'")
 
 
 def resolve_files(paths):
-    gif = audio = lrc = None
+    files = {}
     for a in paths:
-        ext = os.path.splitext(a)[1].lower()
-        if ext == ".gif":
-            gif = a
-        elif ext in (".mp3", ".wav", ".wma", ".ogg", ".flac", ".m4a"):
-            audio = a
-        elif ext == ".lrc":
-            lrc = a
+        k = kind_of(a)
+        if k:
+            files[k] = a
+    for k, v in auto_find().items():
+        files.setdefault(k, v)
 
-    interactive = not paths
-    if not gif:
-        gif = clean(input("Caminho do GIF: "))
-    if not audio:
-        audio = clean(input("Caminho da música (.mp3/.wav): "))
-    if interactive and not lrc:
-        v = clean(input("Caminho da letra .lrc (Enter para pular): "))
-        lrc = v or None
+    if not files.get("gif") or not files.get("audio"):
+        print("Não encontrei os arquivos automaticamente. Informe os caminhos")
+        print("(dica: arraste o arquivo para esta janela e aperte Enter).\n")
+        if not files.get("gif"):
+            files["gif"] = clean(input("GIF: "))
+        if not files.get("audio"):
+            files["audio"] = clean(input("Música (.mp3/.wav): "))
+        if not files.get("lrc"):
+            v = clean(input("Letra .lrc (Enter para pular): "))
+            if v:
+                files["lrc"] = v
 
-    for label, p in (("GIF", gif), ("Música", audio)):
+    for label, key in (("GIF", "gif"), ("Música", "audio")):
+        p = files.get(key)
         if not p or not os.path.isfile(p):
             raise SystemExit("%s não encontrado: %s" % (label, p))
+    lrc = files.get("lrc")
     if lrc and not os.path.isfile(lrc):
-        print("Aviso: letra não encontrada, seguindo sem letra.")
         lrc = None
-    return gif, audio, lrc
+    return files["gif"], files["audio"], lrc
 
 
 # ---------------------------------------------------------------- main
 def run(args):
     gif, audio_path, lrc = resolve_files(args.files)
 
-    if not args.no_wait:
-        input("Maximize a janela (ou ajuste a fonte) e pressione Enter para começar... ")
-
-    cols, rows = shutil.get_terminal_size()
-    cols -= 1  # evita quebra de linha automática no último caractere
-    lyric_rows = args.lyric_rows if lrc else 0
-    anim_rows = max(4, rows - lyric_rows - 1)
-
-    frames, ends, total = load_frames(gif, cols, anim_rows, args.quant,
-                                      args.jitter, not args.no_contrast)
-    times, lyrics = parse_lrc(lrc) if lrc else ([], [])
-
-    audio = make_audio(audio_path)
-
-    print(CLEAR + HIDE, end="")
-    audio.play()
-    last_frame, last_line = -1, -2
-
+    restore = lambda: None
     try:
-        while audio.playing():
-            t = audio.position()
+        if args.wait:
+            input("Ajuste o tamanho da janela e pressione Enter para começar... ")
+        elif not args.no_big:
+            restore = go_big()
 
-            fi = min(bisect.bisect_left(ends, t % total), len(frames) - 1)
-            li = bisect.bisect_right(times, t - args.offset) - 1 if times else -1
+        cols, rows = shutil.get_terminal_size()
+        cols -= 1  # evita quebra de linha automática no último caractere
+        lyric_rows = args.lyric_rows if lrc else 0
+        anim_rows = max(4, rows - lyric_rows - 1)
 
-            if fi != last_frame or li != last_line:
-                buf = [HOME, frames[fi]]
-                if lyric_rows:
-                    buf.append("\n" + "─" * cols)
-                    for off in range(-1, lyric_rows - 2):
-                        j = li + off
-                        txt = lyrics[j] if 0 <= j < len(lyrics) else ""
-                        style = "\033[1;97m" if off == 0 else "\033[2m"
-                        buf.append("\n" + style + center(txt, cols) + RESET)
-                sys.stdout.write("".join(buf))
-                sys.stdout.flush()
-                last_frame, last_line = fi, li
+        frames, ends, total = load_frames(gif, cols, anim_rows, args.quant,
+                                          args.jitter, not args.no_contrast)
+        times, lyrics = parse_lrc(lrc) if lrc else ([], [])
 
-            time.sleep(0.01)
+        audio = make_audio(audio_path)
+
+        print(CLEAR + HIDE, end="")
+        audio.play()
+        last_frame, last_line = -1, -2
+
+        try:
+            while audio.playing():
+                if quit_key_pressed():
+                    break
+                t = audio.position()
+
+                fi = min(bisect.bisect_left(ends, t % total), len(frames) - 1)
+                li = bisect.bisect_right(times, t - args.offset) - 1 if times else -1
+
+                if fi != last_frame or li != last_line:
+                    buf = [HOME, frames[fi]]
+                    if lyric_rows:
+                        buf.append("\n" + "─" * cols)
+                        for off in range(-1, lyric_rows - 2):
+                            j = li + off
+                            txt = lyrics[j] if 0 <= j < len(lyrics) else ""
+                            style = "\033[1;97m" if off == 0 else "\033[2m"
+                            buf.append("\n" + style + center(txt, cols) + RESET)
+                    sys.stdout.write("".join(buf))
+                    sys.stdout.flush()
+                    last_frame, last_line = fi, li
+
+                time.sleep(0.01)
+        finally:
+            audio.stop()
+            print(SHOW + RESET + CLEAR + HOME, end="")
     finally:
-        audio.stop()
-        print(SHOW + RESET + CLEAR + HOME, end="")
+        restore()
 
 
 def parse_args():
     ap = argparse.ArgumentParser(description="GIF em ASCII colorido com música e letra.")
-    ap.add_argument("files", nargs="*", help=".gif, áudio e .lrc (qualquer ordem)")
+    ap.add_argument("files", nargs="*", help=".gif, áudio e .lrc (qualquer ordem, opcional)")
     ap.add_argument("--lyric-rows", type=int, default=5, help="linhas reservadas para a letra")
     ap.add_argument("--offset", type=float, default=0.0,
                     help="segundos para atrasar a letra (negativo adianta)")
@@ -292,7 +387,8 @@ def parse_args():
     ap.add_argument("--jitter", type=int, default=0,
                     help="sorteia caracteres vizinhos na rampa (ex: 2)")
     ap.add_argument("--no-contrast", action="store_true", help="desliga o autocontraste")
-    ap.add_argument("--no-wait", action="store_true", help="não pede Enter antes de começar")
+    ap.add_argument("--no-big", action="store_true", help="não tenta aumentar a janela")
+    ap.add_argument("--wait", action="store_true", help="pede Enter antes de começar")
     return ap.parse_args()
 
 
